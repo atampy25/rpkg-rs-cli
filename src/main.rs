@@ -12,9 +12,9 @@ use glacier_commons::{
 	game::{GamePlatform, GlacierGame, StorePlatform},
 	game_detection::detect_installs,
 	hash_list::HASH_LIST,
-	metadata::{ExtendedResourceMetadata, ResourceMetadata, ResourceType, RuntimeID},
-	rpkg_tool::RpkgResourceMeta
+	metadata::{LanguageCode, ReferenceFlags, ResourceMetadata, ResourceType, RuntimeID}
 };
+use glacier_ini::IniFileSystem;
 use indicatif::{ParallelProgressIterator, ProgressBar, ProgressIterator, ProgressStyle};
 use itertools::Itertools;
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
@@ -39,13 +39,26 @@ struct Args {
 
 #[derive(Subcommand, Clone)]
 pub enum Command {
+	Probe {
+		/// The RPKG file(s) to probe.
+		#[clap(required = true)]
+		rpkg: Vec<PathBuf>,
+
+		/// The game version of the RPKG file(s).
+		version: GlacierGameWrapper
+	},
+
 	Extract {
 		#[clap(subcommand)]
 		source: Source,
 
 		/// Where to extract to. If not specified, will extract to the current directory.
 		#[clap(short, long)]
-		output: Option<PathBuf>
+		output: Option<PathBuf>,
+
+		/// Whether to list the resources that would be extracted, instead of actually extracting them.
+		#[clap(short, long)]
+		list: bool
 	},
 
 	GenerateRpkg {
@@ -82,10 +95,7 @@ pub enum Command {
 		/// For patch files, a list of resources that should be included in the patch's unneeded resources list, rendering them inaccessible by the game from that partition.
 		#[clap(long)]
 		unneeded_resources: Vec<RuntimeID>
-	},
-
-	/// Convert a metadata.json file to an RPKG Tool meta.json file.
-	ConvertMetaToRpkgTool { input: PathBuf, output: Option<PathBuf> }
+	}
 }
 
 #[derive(Subcommand, Clone)]
@@ -293,7 +303,148 @@ fn main() -> Result<()> {
 
 	let args = Args::parse();
 	match args.command {
-		Command::Extract { source, output } => {
+		Command::Probe { rpkg, version } => {
+			HASH_LIST.load_cached()?;
+
+			let version = GlacierGame::from(version);
+			let languages: &[LanguageCode] = match version {
+				GlacierGame::H1 | GlacierGame::H2 => &[
+					"xx".parse()?,
+					"en".parse()?,
+					"fr".parse()?,
+					"it".parse()?,
+					"de".parse()?,
+					"es".parse()?,
+					"ru".parse()?,
+					"mx".parse()?,
+					"br".parse()?,
+					"pl".parse()?,
+					"cn".parse()?,
+					"jp".parse()?,
+					"tc".parse()?
+				],
+				GlacierGame::H3 => &[
+					"xx".parse()?,
+					"en".parse()?,
+					"fr".parse()?,
+					"it".parse()?,
+					"de".parse()?,
+					"es".parse()?,
+					"ru".parse()?,
+					"cn".parse()?,
+					"tc".parse()?,
+					"jp".parse()?
+				],
+				GlacierGame::FL => &[
+					"en".parse()?,
+					"fr".parse()?,
+					"it".parse()?,
+					"de".parse()?,
+					"es".parse()?,
+					"ru".parse()?,
+					"mx".parse()?,
+					"br".parse()?,
+					"pl".parse()?,
+					"cn".parse()?,
+					"jp".parse()?,
+					"tc".parse()?,
+					"ko".parse()?,
+					"tr".parse()?,
+					"uk".parse()?
+				]
+			};
+
+			let rpkg_count = rpkg.len() as u64;
+			let rpkg_paths = rpkg.to_owned();
+			let rpkgs = rpkg
+				.into_iter()
+				.progress_with(
+					ProgressBar::new(rpkg_count)
+						.with_message("Loading RPKGs")
+						.with_prefix(">")
+						.with_style(
+							ProgressStyle::default_bar()
+								.template("{prefix:.green} {msg:.blue} {wide_bar} {human_pos}/{human_len}")?
+						)
+				)
+				.map(|rpkg| ResourcePackage::from_file(&rpkg, version.into()).context("Invalid RPKG file"))
+				.collect::<Result<Vec<_>>>()?;
+
+			for (rpkg, rpkg_path) in rpkgs.into_iter().zip(rpkg_paths) {
+				println!("{}", rpkg_path.display());
+				println!("Version: {:?}", rpkg.version());
+				println!("Contains legacy references: {}", rpkg.has_legacy_references());
+				println!(
+					"\nUnneeded resources:{}",
+					if rpkg.unneeded_resource_ids().is_empty() {
+						" N/A"
+					} else {
+						""
+					}
+				);
+
+				for id in rpkg.unneeded_resource_ids() {
+					let id = RuntimeID::try_from(id)?;
+					println!("\t{}", id.to_hash());
+					println!(
+						"\t\t{}",
+						id.get_path_or_hint()
+							.map_or_else(|| "No path".into(), |p| p.to_string())
+					);
+				}
+
+				println!("\nResources:{}", if rpkg.resources().is_empty() { " N/A" } else { "" });
+
+				for (id, info) in rpkg.resources() {
+					let id = RuntimeID::try_from(id)?;
+					println!("\t{}.{}", id.to_hash(), info.data_type());
+					println!(
+						"\t\t{}",
+						id.get_path_or_hint()
+							.map_or_else(|| "No path".into(), |p| p.to_string())
+					);
+					println!("\t\tOffset: {}", info.data_offset());
+					println!(
+						"\t\tCompressed: {}{}",
+						info.is_compressed(),
+						info.compressed_size()
+							.map_or_else(|| "".to_string(), |s| format!(" ({s} bytes compressed)"))
+					);
+					println!("\t\tScrambled: {}", info.is_scrambled());
+					println!("\t\tSize: {} bytes", info.size());
+					println!(
+						"\t\tSystem memory requirement: {} bytes",
+						info.system_memory_requirement()
+					);
+					println!(
+						"\t\tVideo memory requirement: {} bytes",
+						info.video_memory_requirement()
+					);
+					println!(
+						"\t\tReferences:{}",
+						if info.references().is_empty() { " N/A" } else { "" }
+					);
+					for (ref_id, flags) in info.references() {
+						let ref_id = RuntimeID::try_from(ref_id)?;
+						let flags = ReferenceFlags::from_rpkg_rs(*flags, languages).context("Unknown language")?;
+						println!(
+							"\t\t\t{}\t{:?}\t{}\t{}{}",
+							ref_id.to_hash(),
+							flags.reference_type,
+							flags.acquired,
+							flags.language.map_or_else(|| "N/A".into(), |l| l.to_string()),
+							if let Some(path_or_hint) = ref_id.get_path_or_hint() {
+								format!("\t{}", path_or_hint)
+							} else {
+								"".into()
+							}
+						);
+					}
+				}
+			}
+		}
+
+		Command::Extract { source, output, list } => {
 			HASH_LIST.load_cached()?;
 
 			match source {
@@ -303,6 +454,52 @@ fn main() -> Result<()> {
 					resources
 				} => {
 					let version = GlacierGame::from(version);
+					let languages: &[LanguageCode] = match version {
+						GlacierGame::H1 | GlacierGame::H2 => &[
+							"xx".parse()?,
+							"en".parse()?,
+							"fr".parse()?,
+							"it".parse()?,
+							"de".parse()?,
+							"es".parse()?,
+							"ru".parse()?,
+							"mx".parse()?,
+							"br".parse()?,
+							"pl".parse()?,
+							"cn".parse()?,
+							"jp".parse()?,
+							"tc".parse()?
+						],
+						GlacierGame::H3 => &[
+							"xx".parse()?,
+							"en".parse()?,
+							"fr".parse()?,
+							"it".parse()?,
+							"de".parse()?,
+							"es".parse()?,
+							"ru".parse()?,
+							"cn".parse()?,
+							"tc".parse()?,
+							"jp".parse()?
+						],
+						GlacierGame::FL => &[
+							"en".parse()?,
+							"fr".parse()?,
+							"it".parse()?,
+							"de".parse()?,
+							"es".parse()?,
+							"ru".parse()?,
+							"mx".parse()?,
+							"br".parse()?,
+							"pl".parse()?,
+							"cn".parse()?,
+							"jp".parse()?,
+							"tc".parse()?,
+							"ko".parse()?,
+							"tr".parse()?,
+							"uk".parse()?
+						]
+					};
 
 					let rpkg_count = rpkg.len() as u64;
 					let rpkgs = rpkg
@@ -351,21 +548,28 @@ fn main() -> Result<()> {
 												output.join(format!("{}.{}", resource.to_hash(), res_info.data_type()))
 											}
 										);
-										fs::create_dir_all(output.parent().unwrap())?;
+										if !list {
+											fs::create_dir_all(output.parent().unwrap())?;
+										}
 										output
 									};
 
-									let meta =
-										ResourceMetadata::try_from(res_info).context("Resource metadata is invalid")?;
+									let meta = ResourceMetadata::from_rpkg_rs(res_info, languages)
+										.context("Resource metadata is invalid")?;
+
 									let data = rpkg
 										.read_resource(&to_rrid(resource))
 										.context("Couldn't extract resource data")?;
 
-									meta.serialize(&mut serde_json::Serializer::with_formatter(
-										&mut File::create(output.with_added_extension("metadata.json"))?,
-										PrettyFormatter::with_indent(b"\t")
-									))?;
-									fs::write(output, data)?;
+									if list {
+										println!("{}.{}", resource.to_hash(), meta.resource_type);
+									} else {
+										meta.serialize(&mut serde_json::Serializer::with_formatter(
+											&mut File::create(output.with_added_extension("metadata.json"))?,
+											PrettyFormatter::with_indent(b"\t")
+										))?;
+										fs::write(output, data)?;
+									}
 
 									return Ok(());
 								}
@@ -423,6 +627,18 @@ fn main() -> Result<()> {
 
 					progress.enable_steady_tick(Duration::from_millis(100));
 
+					let languages = format!(
+						"xx,{}",
+						IniFileSystem::from_path(
+							game_path.join("thumbs.dat"),
+							rpkg_rs::GlacierGame::from(version).into()
+						)?
+						.option("application/AvailableTextLocales")?
+					)
+					.split(',')
+					.map(|l| l.trim().try_into())
+					.collect::<Result<Vec<_>, _>>()?;
+
 					let game_files = PartitionManager::from_game_par(game_path, version.into(), true)?;
 
 					progress.finish();
@@ -443,8 +659,9 @@ fn main() -> Result<()> {
 							let rrid = to_rrid(resource);
 							for partition in &game_files.partitions {
 								if partition.contains(&rrid) {
-									let meta = ResourceMetadata::try_from(partition.get_resource_info(&rrid)?)
-										.context("Resource metadata is invalid")?;
+									let meta =
+										ResourceMetadata::from_rpkg_rs(partition.get_resource_info(&rrid)?, &languages)
+											.context("Resource metadata is invalid")?;
 
 									let data = partition
 										.read_resource(&rrid)
@@ -467,15 +684,21 @@ fn main() -> Result<()> {
 												output.join(format!("{}.{}", resource.to_hash(), meta.resource_type))
 											}
 										);
-										fs::create_dir_all(output.parent().unwrap())?;
+										if !list {
+											fs::create_dir_all(output.parent().unwrap())?;
+										}
 										output
 									};
 
-									meta.serialize(&mut serde_json::Serializer::with_formatter(
-										&mut File::create(output.with_added_extension("metadata.json"))?,
-										PrettyFormatter::with_indent(b"\t")
-									))?;
-									fs::write(output, data)?;
+									if list {
+										println!("{}.{}", resource.to_hash(), meta.resource_type);
+									} else {
+										meta.serialize(&mut serde_json::Serializer::with_formatter(
+											&mut File::create(output.with_added_extension("metadata.json"))?,
+											PrettyFormatter::with_indent(b"\t")
+										))?;
+										fs::write(output, data)?;
+									}
 
 									return Ok(());
 								}
@@ -500,6 +723,54 @@ fn main() -> Result<()> {
 			unneeded_resources
 		} => {
 			let version = GlacierGame::from(version);
+
+			let languages: &[LanguageCode] = match version {
+				GlacierGame::H1 | GlacierGame::H2 => &[
+					"xx".parse()?,
+					"en".parse()?,
+					"fr".parse()?,
+					"it".parse()?,
+					"de".parse()?,
+					"es".parse()?,
+					"ru".parse()?,
+					"mx".parse()?,
+					"br".parse()?,
+					"pl".parse()?,
+					"cn".parse()?,
+					"jp".parse()?,
+					"tc".parse()?
+				],
+				GlacierGame::H3 => &[
+					"xx".parse()?,
+					"en".parse()?,
+					"fr".parse()?,
+					"it".parse()?,
+					"de".parse()?,
+					"es".parse()?,
+					"ru".parse()?,
+					"cn".parse()?,
+					"tc".parse()?,
+					"jp".parse()?
+				],
+				GlacierGame::FL => &[
+					"en".parse()?,
+					"fr".parse()?,
+					"it".parse()?,
+					"de".parse()?,
+					"es".parse()?,
+					"ru".parse()?,
+					"mx".parse()?,
+					"br".parse()?,
+					"pl".parse()?,
+					"cn".parse()?,
+					"jp".parse()?,
+					"tc".parse()?,
+					"ko".parse()?,
+					"tr".parse()?,
+					"uk".parse()?
+				]
+			};
+
 			let mut builder = PackageBuilder::new_with_patch_id(
 				PartitionId {
 					part_type: partition_type.into(),
@@ -559,11 +830,13 @@ fn main() -> Result<()> {
 							);
 							resource.with_references(meta.core_info.references.into_iter().map(|x| {
 								(
-									to_rrid(x.resource),
+									to_rrid(x.id),
 									if legacy_flags {
 										ResourceReferenceFlags::Legacy(x.flags.as_legacy().into())
 									} else {
-										ResourceReferenceFlags::Standard(x.flags.as_modern().into())
+										ResourceReferenceFlags::Standard(
+											x.flags.as_modern(languages).expect("Unknown language").into()
+										)
 									}
 								)
 							}));
@@ -605,43 +878,6 @@ fn main() -> Result<()> {
 			)?;
 
 			progress.finish();
-		}
-
-		Command::ConvertMetaToRpkgTool { input, output } => {
-			let meta: ResourceMetadata = serde_json::from_reader(File::open(&input)?)?;
-
-			let data_path = input.parent().context("No parent")?.join(
-				input
-					.file_stem()
-					.and_then(|x| x.to_str())
-					.context("Invalid filename")?
-					.rsplit_once('.')
-					.context("Invalid filename")?
-					.0
-			);
-
-			let output = if let Some(output) = output {
-				output
-			} else {
-				data_path.with_added_extension("meta.json")
-			};
-
-			RpkgResourceMeta::from_resource_metadata(
-				if data_path.is_file() {
-					meta.to_extended(&fs::read(&data_path)?, GlacierGame::H3)?
-				} else {
-					ExtendedResourceMetadata {
-						core_info: meta,
-						system_memory_requirement: u32::MAX,
-						video_memory_requirement: u32::MAX
-					}
-				},
-				false
-			)
-			.serialize(&mut serde_json::Serializer::with_formatter(
-				&mut File::create(output)?,
-				PrettyFormatter::with_indent(b"\t")
-			))?;
 		}
 	}
 }
